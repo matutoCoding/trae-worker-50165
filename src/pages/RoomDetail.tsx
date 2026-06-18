@@ -14,7 +14,8 @@ import {
   Monitor,
   Wifi,
   Coffee,
-  Info
+  Info,
+  Wrench
 } from 'lucide-react';
 import { useAuthStore } from '../store/useAuthStore';
 import { useBookingStore } from '../store/useBookingStore';
@@ -93,14 +94,37 @@ export default function RoomDetail() {
   };
 
   const selectedSlotObjects = selectedSlots.map(id => getSlotObject(id)).filter(Boolean) as TimeSlot[];
+  const sortedSelectedSlots = [...selectedSlotObjects].sort((a, b) => a.startTime.localeCompare(b.startTime));
   const totalHours = selectedSlots.length;
-  const selectedStart = selectedSlotObjects.length > 0 ? selectedSlotObjects[0].startTime : '';
-  const selectedEnd = selectedSlotObjects.length > 0 ? selectedSlotObjects[selectedSlotObjects.length - 1].endTime : '';
+  const selectedStart = sortedSelectedSlots.length > 0 ? sortedSelectedSlots[0].startTime : '';
+  const selectedEnd = sortedSelectedSlots.length > 0 ? sortedSelectedSlots[sortedSelectedSlots.length - 1].endTime : '';
   const isMerged = selectedSlots.length > 1;
+
+  const isConsecutive = (() => {
+    if (sortedSelectedSlots.length <= 1) return true;
+    for (let i = 1; i < sortedSelectedSlots.length; i++) {
+      if (sortedSelectedSlots[i - 1].endTime !== sortedSelectedSlots[i].startTime) {
+        return false;
+      }
+    }
+    return true;
+  })();
+
+  const isMaintenance = currentRoom?.status === 'maintenance';
 
   const handleConfirmBooking = async () => {
     if (!user?.departmentId) {
       setBookingError('您的账号未关联院系信息，无法预约');
+      return;
+    }
+
+    if (isMaintenance) {
+      setBookingError('研讨间维护中，无法预约');
+      return;
+    }
+
+    if (!isConsecutive) {
+      setBookingError('请选择连续的时段，不连续的时段需要分开预约');
       return;
     }
 
@@ -139,16 +163,38 @@ export default function RoomDetail() {
         >
           <ChevronLeft size={20} />
         </Link>
-        <div>
-          <h1 className="text-xl font-serif font-semibold text-slate-800">
-            {currentRoom?.name || '加载中...'}
-          </h1>
-          <p className="text-sm text-slate-500">{currentRoom?.location}</p>
+        <div className="flex items-center gap-3">
+          <div>
+            <h1 className="text-xl font-serif font-semibold text-slate-800">
+              {currentRoom?.name || '加载中...'}
+            </h1>
+            <p className="text-sm text-slate-500">{currentRoom?.location}</p>
+          </div>
+          {isMaintenance && (
+            <span className="inline-flex items-center gap-1 px-3 py-1 bg-amber-100 text-amber-700 rounded-full text-sm font-medium">
+              <Wrench size={14} />
+              维护中
+            </span>
+          )}
         </div>
       </div>
 
+      {isMaintenance && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 flex items-start gap-3">
+          <AlertCircle size={20} className="text-amber-500 flex-shrink-0 mt-0.5" />
+          <div>
+            <p className="font-medium text-amber-800">研讨间维护中</p>
+            <p className="text-sm text-amber-600">该研讨间目前处于维护状态，暂时无法预约，请选择其他研讨间</p>
+          </div>
+        </div>
+      )}
+
       {currentRoom && (
-        <div className="bg-gradient-to-r from-slate-800 to-blue-900 rounded-2xl p-6 text-white">
+        <div className={`rounded-2xl p-6 text-white ${
+          isMaintenance 
+            ? 'bg-gradient-to-r from-slate-600 to-amber-700' 
+            : 'bg-gradient-to-r from-slate-800 to-blue-900'
+        }`}>
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div className="flex items-center gap-6">
               <div className="flex items-center gap-2">
@@ -157,7 +203,7 @@ export default function RoomDetail() {
               </div>
               <div className="flex items-center gap-2">
                 <Clock size={18} className="text-blue-300" />
-                <span>{currentRoom.openTime} - {currentRoom.closeTime}</span>
+                <span>开放时间 {currentRoom.openTime} - {currentRoom.closeTime}</span>
               </div>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -221,11 +267,11 @@ export default function RoomDetail() {
               <button
                 key={date.toISOString()}
                 onClick={() => !isPast && handleDateClick(date)}
-                disabled={isPast}
+                disabled={isPast || isMaintenance}
                 className={`py-3 rounded-xl transition-all text-center ${
                   isSelected
                     ? 'bg-gradient-to-br from-blue-600 to-blue-700 text-white shadow-lg'
-                    : isPast
+                    : isPast || isMaintenance
                     ? 'text-slate-300 cursor-not-allowed'
                     : isToday
                     ? 'bg-blue-50 text-blue-600 font-semibold hover:bg-blue-100'
@@ -235,7 +281,7 @@ export default function RoomDetail() {
                 <div className="text-lg font-semibold">
                   {format(date, 'd')}
                 </div>
-                {isToday && !isSelected && (
+                {isToday && !isSelected && !isPast && !isMaintenance && (
                   <div className="text-xs mt-1">今天</div>
                 )}
               </button>
@@ -246,7 +292,7 @@ export default function RoomDetail() {
         <div className="mb-4">
           <h4 className="text-sm font-medium text-slate-600 mb-3 flex items-center gap-2">
             <Clock size={16} className="text-blue-600" />
-            选择时段（点击相邻时段可连续预约，系统将自动合并）
+            选择时段（请选择连续时段，系统将自动合并为一次预约）
           </h4>
           
           <div className="grid grid-cols-4 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-12 gap-2">
@@ -258,7 +304,7 @@ export default function RoomDetail() {
                     toggleSlotSelection(slot);
                   }
                 }}
-                disabled={slot.status !== 'available' && slot.userId !== user?.id}
+                disabled={slot.status !== 'available'}
                 className={`p-3 rounded-xl border-2 text-sm font-medium transition-all ${
                   getSlotStatusColor(slot)
                 }`}
@@ -267,6 +313,9 @@ export default function RoomDetail() {
                 <div className="text-xs opacity-70">-{slot.endTime}</div>
                 {slot.isMerged && (
                   <div className="text-[10px] mt-1">合并</div>
+                )}
+                {slot.status === 'maintenance' && (
+                  <div className="text-[10px] mt-1">维护</div>
                 )}
               </button>
             ))}
@@ -293,15 +342,25 @@ export default function RoomDetail() {
         </div>
       </div>
 
-      {selectedSlots.length > 0 && (
-        <div className="bg-gradient-to-r from-blue-50 to-indigo-50 rounded-2xl p-6 border border-blue-200 sticky bottom-6 z-20">
+      {selectedSlots.length > 0 && !isMaintenance && (
+        <div className={`rounded-2xl p-6 border sticky bottom-6 z-20 ${
+          isConsecutive 
+            ? 'bg-gradient-to-r from-blue-50 to-indigo-50 border-blue-200' 
+            : 'bg-gradient-to-r from-amber-50 to-orange-50 border-amber-200'
+        }`}>
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div>
               <h4 className="font-semibold text-slate-800 mb-1 flex items-center gap-2">
                 已选择时段
-                {isMerged && (
+                {isMerged && isConsecutive && (
                   <span className="text-xs bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full">
                     合并预约
+                  </span>
+                )}
+                {!isConsecutive && (
+                  <span className="text-xs bg-amber-100 text-amber-700 px-2 py-0.5 rounded-full flex items-center gap-1">
+                    <AlertCircle size={12} />
+                    时段不连续
                   </span>
                 )}
               </h4>
@@ -311,10 +370,16 @@ export default function RoomDetail() {
                   共 {totalHours} 小时
                 </span>
               </p>
-              {isMerged && (
+              {isMerged && isConsecutive && (
                 <p className="text-xs text-blue-600 mt-2 flex items-center gap-1">
                   <Info size={14} />
                   系统将自动合并相邻时段为一次连续预约
+                </p>
+              )}
+              {!isConsecutive && (
+                <p className="text-xs text-amber-600 mt-2 flex items-center gap-1">
+                  <AlertCircle size={14} />
+                  当前选择的时段不连续，请选择连续时段或分多次预约
                 </p>
               )}
             </div>
@@ -327,7 +392,12 @@ export default function RoomDetail() {
               </button>
               <button
                 onClick={() => setShowConfirmModal(true)}
-                className="px-8 py-3 bg-gradient-to-r from-blue-600 to-blue-700 text-white font-semibold rounded-xl shadow-lg shadow-blue-500/25 hover:shadow-xl hover:shadow-blue-500/30 transition-all active:scale-[0.98]"
+                disabled={!isConsecutive || isLoading}
+                className={`px-8 py-3 font-semibold rounded-xl shadow-lg transition-all active:scale-[0.98] ${
+                  isConsecutive && !isLoading
+                    ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white shadow-blue-500/25 hover:shadow-xl hover:shadow-blue-500/30'
+                    : 'bg-slate-200 text-slate-400 cursor-not-allowed'
+                }`}
               >
                 确认预约
               </button>

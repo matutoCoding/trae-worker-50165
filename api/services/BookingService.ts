@@ -1,6 +1,14 @@
 import db from '../db/database';
 import { quotaService } from './QuotaService';
-import { generateTimeSlotsForDate, splitBookingOnCancellation, TimeSlotInternal } from './BookingMergeService';
+import {
+  generateTimeSlotsForDate,
+  splitBookingBySlotIds,
+  groupConsecutiveSlots,
+  mergeSlotGroupToBooking,
+  isSingleConsecutiveBlock,
+  sortSlotsByTime,
+  TimeSlotInternal
+} from './BookingMergeService';
 import { Booking, TimeSlot, BookResponse, CancelBookingResponse } from '../../shared/types';
 
 class BookingService {
@@ -57,7 +65,11 @@ class BookingService {
   }
 
   async getRoomSchedule(roomId: string, date: string): Promise<{ roomId: string; date: string; slots: TimeSlot[] }> {
-    const slots = generateTimeSlotsForDate(date, roomId);
+    const room = await this.getRoomById(roomId);
+    if (!room) {
+      return { roomId, date, slots: [] };
+    }
+    const slots = generateTimeSlotsForDate(date, roomId, room.openTime, room.closeTime, room.status);
     return { roomId, date, slots };
   }
 
@@ -68,26 +80,51 @@ class BookingService {
     date: string,
     slotIds: string[]
   ): Promise<BookResponse & { success: boolean; message?: string }> {
-    const allSlots = generateTimeSlotsForDate(date, roomId);
+    const room = await this.getRoomById(roomId);
+    if (!room) {
+      return { success: false, bookingId: '', mergedSlots: [], quotaDeducted: 0, remainingQuota: 0, message: '研讨间不存在' };
+    }
+
+    if (room.status === 'maintenance') {
+      return { success: false, bookingId: '', mergedSlots: [], quotaDeducted: 0, remainingQuota: 0, message: '研讨间维护中，无法预约' };
+    }
+
+    const allSlots = generateTimeSlotsForDate(date, roomId, room.openTime, room.closeTime, room.status);
     const selectedSlots = allSlots.filter(s => slotIds.includes(s.id));
 
     if (selectedSlots.length === 0) {
       return { success: false, bookingId: '', mergedSlots: [], quotaDeducted: 0, remainingQuota: 0, message: '请选择有效时段' };
     }
 
-    const unavailableSlots = selectedSlots.filter(s => s.status === 'booked');
+    const unavailableSlots = selectedSlots.filter(s => s.status !== 'available');
     if (unavailableSlots.length > 0) {
-      return { success: false, bookingId: '', mergedSlots: [], quotaDeducted: 0, remainingQuota: 0, message: '部分时段已被预订' };
+      return { success: false, bookingId: '', mergedSlots: [], quotaDeducted: 0, remainingQuota: 0, message: '部分时段不可预订' };
     }
 
-    const userExistingSlots = allSlots.filter(s => s.status === 'booked' && s.userId === userId) as unknown as TimeSlotInternal[];
-    const newSlots: TimeSlotInternal[] = selectedSlots.map(s => ({
+    const selectedInternal: TimeSlotInternal[] = selectedSlots.map(s => ({
       id: s.id,
       startTime: s.startTime,
       endTime: s.endTime,
       isBooked: true,
       userId
     }));
+
+    if (!isSingleConsecutiveBlock(selectedInternal)) {
+      return { 
+        success: false, 
+        bookingId: '', 
+        mergedSlots: [], 
+        quotaDeducted: 0, 
+        remainingQuota: 0, 
+        message: '请选择连续的时段，不连续的时段需要分开预约' 
+      };
+    }
+
+    const userExistingSlots = allSlots.filter(s => s.status === 'booked' && s.userId === userId) as unknown as TimeSlotInternal[];
+    
+    const allUserSlots = [...userExistingSlots, ...selectedInternal];
+    const userGroups = groupConsecutiveSlots(allUserSlots);
+    const newSlotGroup = userGroups.find(g => g.some(slot => slotIds.includes(slot.id))) || selectedInternal;
 
     const quotaResult = await quotaService.deductQuota(departmentId, selectedSlots.length);
     if (!quotaResult.success) {
@@ -102,57 +139,105 @@ class BookingService {
     }
 
     try {
-      const sortedSlots = [...selectedSlots].sort((a, b) => a.startTime.localeCompare(b.startTime));
-      const startTime = sortedSlots[0].startTime;
-      const endTime = sortedSlots[sortedSlots.length - 1].endTime;
+      const existingBookingIds = [...new Set(userExistingSlots.map(s => s.bookingId).filter(Boolean))] as string[];
 
-      const bookingId = `booking_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      const isMerged = selectedSlots.length > 1 || userExistingSlots.length > 0;
+      const mergedGroupInfo = mergeSlotGroupToBooking(newSlotGroup);
+      const finalBookingId = `booking_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+      const isMerged = newSlotGroup.length > 1 || existingBookingIds.length > 0;
 
-      db.prepare(`
-        INSERT INTO bookings (id, user_id, room_id, department_id, booking_date, start_time, end_time, slot_count, status, is_merged, merged_from_ids, quota_deducted)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
-      `).run(
-        bookingId,
-        userId,
-        roomId,
-        departmentId,
-        date,
-        startTime,
-        endTime,
-        selectedSlots.length,
-        isMerged ? 1 : 0,
-        JSON.stringify(slotIds),
-        selectedSlots.length
-      );
+      const mergedSlotIds = newSlotGroup.map(s => s.id);
 
+      existingBookingIds.forEach(bookingId => {
+        db.prepare(`
+          UPDATE booking_slots SET booking_id = ? WHERE booking_id = ?
+        `).run(finalBookingId, bookingId);
+        db.prepare(`
+          UPDATE bookings SET status = 'merged' WHERE id = ?
+        `).run(bookingId);
+      });
+
+      const sortedNewSlots = sortSlotsByTime(selectedInternal);
       const insertSlot = db.prepare(`
         INSERT INTO booking_slots (id, booking_id, room_id, slot_date, start_time, end_time, sequence)
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `);
+      const existingSlotsForBooking = db.prepare(`
+        SELECT * FROM booking_slots WHERE booking_id = ? ORDER BY start_time
+      `).all(finalBookingId) as any[];
+      
+      const allFinalSlots = [
+        ...existingSlotsForBooking.map((s, i) => ({ ...s, seq: i + 1 })),
+        ...sortedNewSlots.map((s, i) => ({ id: s.id, start_time: s.startTime, end_time: s.endTime, seq: existingSlotsForBooking.length + i + 1 }))
+      ].sort((a, b) => a.start_time.localeCompare(b.start_time));
 
-      sortedSlots.forEach((slot, index) => {
-        insertSlot.run(
-          slot.id,
-          bookingId,
-          roomId,
-          date,
-          slot.startTime,
-          slot.endTime,
-          index + 1
-        );
+      const existingSlotIds = existingSlotsForBooking.map(s => s.id);
+      let seq = 1;
+      allFinalSlots.forEach(slot => {
+        if (existingSlotIds.includes(slot.id)) {
+          db.prepare('UPDATE booking_slots SET sequence = ? WHERE id = ?').run(seq++, slot.id);
+        } else {
+          insertSlot.run(slot.id, finalBookingId, roomId, date, slot.start_time, slot.end_time, seq++);
+        }
       });
 
-      const mergedSlots = [{ startTime, endTime }];
+      if (existingBookingIds.length > 0) {
+        db.prepare(`
+          UPDATE bookings SET 
+            start_time = ?, 
+            end_time = ?, 
+            slot_count = ?,
+            is_merged = ?,
+            merged_from_ids = ?,
+            quota_deducted = quota_deducted + ?
+          WHERE id = ?
+        `).run(
+          mergedGroupInfo.startTime,
+          mergedGroupInfo.endTime,
+          mergedGroupInfo.slotCount,
+          isMerged ? 1 : 0,
+          JSON.stringify(mergedSlotIds),
+          selectedSlots.length,
+          finalBookingId
+        );
+      } else {
+        db.prepare(`
+          INSERT INTO bookings (id, user_id, room_id, department_id, booking_date, start_time, end_time, slot_count, status, is_merged, merged_from_ids, quota_deducted)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+        `).run(
+          finalBookingId,
+          userId,
+          roomId,
+          departmentId,
+          date,
+          mergedGroupInfo.startTime,
+          mergedGroupInfo.endTime,
+          mergedGroupInfo.slotCount,
+          isMerged ? 1 : 0,
+          JSON.stringify(mergedSlotIds),
+          selectedSlots.length
+        );
+      }
+
+      if (existingBookingIds.length === 0) {
+        const existingBookings = db.prepare(`
+          SELECT id FROM bookings WHERE id = ?
+        `).get(finalBookingId);
+        if (!existingBookings) {
+          // 已经在上面创建了
+        }
+      }
+
+      const mergedSlots = [{ startTime: mergedGroupInfo.startTime, endTime: mergedGroupInfo.endTime }];
 
       return {
         success: true,
-        bookingId,
+        bookingId: finalBookingId,
         mergedSlots,
         quotaDeducted: selectedSlots.length,
         remainingQuota: quotaResult.remainingQuota
       };
     } catch (e) {
+      console.error('Create booking error:', e);
       await quotaService.refundQuota(departmentId, selectedSlots.length);
       return { 
         success: false, 
@@ -165,7 +250,11 @@ class BookingService {
     }
   }
 
-  async cancelBooking(bookingId: string, userId: string, slotIds?: string[]): Promise<CancelBookingResponse & { success: boolean; message?: string }> {
+  async cancelBooking(
+    bookingId: string,
+    userId: string,
+    slotIds?: string[]
+  ): Promise<CancelBookingResponse & { success: boolean; message?: string }> {
     const booking = db.prepare(`
       SELECT * FROM bookings WHERE id = ? AND user_id = ? AND status = 'active'
     `).get(bookingId, userId) as any;
@@ -174,36 +263,36 @@ class BookingService {
       return { success: false, refundedQuota: 0, remainingQuota: 0, message: '预约不存在或无权限取消' };
     }
 
-    const allSlots = db.prepare(`
-      SELECT bs.*, b.id as booking_id, b.user_id
-      FROM booking_slots bs
-      INNER JOIN bookings b ON bs.booking_id = b.id
-      WHERE bs.room_id = ? AND bs.slot_date = ? AND b.status = 'active'
-    `).all(booking.room_id, booking.booking_date) as any[];
+    const allBookingSlots = db.prepare(`
+      SELECT * FROM booking_slots WHERE booking_id = ? ORDER BY start_time
+    `).all(bookingId) as any[];
 
-    const allBookings: TimeSlotInternal[] = allSlots.map(s => ({
+    const bookingInternalSlots: TimeSlotInternal[] = allBookingSlots.map(s => ({
       id: s.id,
       startTime: s.start_time,
       endTime: s.end_time,
       isBooked: true,
       bookingId: s.booking_id,
-      userId: s.user_id
+      userId: booking.user_id
     }));
 
-    let refundSlots: TimeSlotInternal[];
-    let remainingSlots: TimeSlotInternal[];
+    let cancelledSlots: TimeSlotInternal[];
+    let remainingGroups: TimeSlotInternal[][];
 
     if (slotIds && slotIds.length > 0) {
-      const bookingSlots = allBookings.filter(s => s.bookingId === bookingId);
-      refundSlots = bookingSlots.filter(s => slotIds.includes(s.id));
-      remainingSlots = bookingSlots.filter(s => !slotIds.includes(s.id));
+      const result = splitBookingBySlotIds(bookingInternalSlots, slotIds);
+      cancelledSlots = result.cancelledSlots;
+      remainingGroups = result.remainingGroups;
     } else {
-      const result = splitBookingOnCancellation(bookingId, allBookings);
-      refundSlots = result.refundSlots;
-      remainingSlots = result.remainingSlots;
+      cancelledSlots = bookingInternalSlots;
+      remainingGroups = [];
     }
 
-    const refundAmount = refundSlots.length;
+    if (cancelledSlots.length === 0) {
+      return { success: false, refundedQuota: 0, remainingQuota: 0, message: '没有可取消的时段' };
+    }
+
+    const refundAmount = cancelledSlots.length;
     const refundResult = await quotaService.refundQuota(booking.department_id, refundAmount);
     if (!refundResult.success) {
       return { success: false, refundedQuota: 0, remainingQuota: 0, message: refundResult.message };
@@ -211,55 +300,58 @@ class BookingService {
 
     const splitBookingIds: string[] = [];
 
-    if (remainingSlots.length > 0) {
-      const sortedRemaining = [...remainingSlots].sort((a, b) => a.startTime.localeCompare(b.startTime));
-      const newBookingId = `booking_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      
-      db.prepare(`
-        INSERT INTO bookings (id, user_id, room_id, department_id, booking_date, start_time, end_time, slot_count, status, is_merged, merged_from_ids, quota_deducted)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)
-      `).run(
-        newBookingId,
-        booking.user_id,
-        booking.room_id,
-        booking.department_id,
-        booking.booking_date,
-        sortedRemaining[0].startTime,
-        sortedRemaining[sortedRemaining.length - 1].endTime,
-        remainingSlots.length,
-        JSON.stringify(remainingSlots.map(s => s.id)),
-        remainingSlots.length
-      );
+    try {
+      if (remainingGroups.length > 0) {
+        remainingGroups.forEach((group, groupIndex) => {
+          const groupInfo = mergeSlotGroupToBooking(group);
+          const newBookingId = `booking_${Date.now()}_${groupIndex}_${Math.random().toString(36).substr(2, 5)}`;
+          
+          db.prepare(`
+            INSERT INTO bookings (id, user_id, room_id, department_id, booking_date, start_time, end_time, slot_count, status, is_merged, merged_from_ids, quota_deducted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)
+          `).run(
+            newBookingId,
+            booking.user_id,
+            booking.room_id,
+            booking.department_id,
+            booking.booking_date,
+            groupInfo.startTime,
+            groupInfo.endTime,
+            groupInfo.slotCount,
+            groupInfo.slotCount > 1 ? 1 : 0,
+            JSON.stringify(group.map(s => s.id)),
+            group.length
+          );
 
-      const updateSlot = db.prepare(`
-        UPDATE booking_slots SET booking_id = ?, sequence = ? WHERE id = ?
-      `);
+          const updateSlot = db.prepare(`
+            UPDATE booking_slots SET booking_id = ?, sequence = ? WHERE id = ?
+          `);
 
-      sortedRemaining.forEach((slot, index) => {
-        updateSlot.run(newBookingId, index + 1, slot.id);
-      });
+          const sortedGroup = sortSlotsByTime(group);
+          sortedGroup.forEach((slot, index) => {
+            updateSlot.run(newBookingId, index + 1, slot.id);
+          });
 
-      splitBookingIds.push(newBookingId);
-    } else {
-      db.prepare('DELETE FROM booking_slots WHERE booking_id = ?').run(bookingId);
-    }
+          splitBookingIds.push(newBookingId);
+        });
+      } else {
+        db.prepare('DELETE FROM booking_slots WHERE booking_id = ?').run(bookingId);
+      }
 
-    if (refundSlots.length > 0 && remainingSlots.length === 0) {
       db.prepare(`
         UPDATE bookings SET status = 'cancelled' WHERE id = ?
       `).run(bookingId);
-    } else if (refundSlots.length > 0) {
-      db.prepare(`
-        UPDATE bookings SET status = 'cancelled' WHERE id = ?
-      `).run(bookingId);
-    }
 
-    return {
-      success: true,
-      refundedQuota: refundAmount,
-      remainingQuota: refundResult.remainingQuota,
-      splitBookings: splitBookingIds.length > 0 ? splitBookingIds : undefined
-    };
+      return {
+        success: true,
+        refundedQuota: refundAmount,
+        remainingQuota: refundResult.remainingQuota,
+        splitBookings: splitBookingIds.length > 0 ? splitBookingIds : undefined
+      };
+    } catch (e) {
+      console.error('Cancel booking error:', e);
+      return { success: false, refundedQuota: 0, remainingQuota: 0, message: '取消失败，请重试' };
+    }
   }
 
   async getUserBookings(userId: string): Promise<Booking[]> {
@@ -268,7 +360,7 @@ class BookingService {
       FROM bookings b
       INNER JOIN rooms r ON b.room_id = r.id
       INNER JOIN users u ON b.user_id = u.id
-      WHERE b.user_id = ?
+      WHERE b.user_id = ? AND b.status IN ('active', 'cancelled')
       ORDER BY b.booking_date DESC, b.start_time DESC
     `).all(userId) as any[];
 
@@ -299,7 +391,7 @@ class BookingService {
       FROM bookings b
       INNER JOIN rooms r ON b.room_id = r.id
       INNER JOIN users u ON b.user_id = u.id
-      WHERE 1=1
+      WHERE b.status IN ('active', 'cancelled')
     `;
     const params: any[] = [];
 

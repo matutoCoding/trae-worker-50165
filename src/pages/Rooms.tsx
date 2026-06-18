@@ -196,24 +196,21 @@ export default function Rooms() {
                   <span className="text-slate-500">开放时间</span>
                   <span className="text-slate-700 font-medium">{room.openTime} - {room.closeTime}</span>
                 </div>
-                <Link
-                  to={`/rooms/${room.id}`}
-                  className={`w-full py-3 rounded-xl font-semibold transition-all flex items-center justify-center gap-2 ${
-                    room.status === 'available'
-                      ? 'bg-gradient-to-r from-blue-600 to-blue-700 text-white hover:from-blue-700 hover:to-blue-800 shadow-lg shadow-blue-500/25'
-                      : 'bg-slate-200 text-slate-400 cursor-not-allowed'
-                  }`}
-                >
-                  {room.status === 'available' ? (
-                    <>
-                      查看排期 <ArrowRight size={16} />
-                    </>
-                  ) : (
-                    <>
-                      <XCircle size={16} /> 暂不可用
-                    </>
-                  )}
-                </Link>
+                {room.status === 'available' ? (
+                  <Link
+                    to={`/rooms/${room.id}`}
+                    className="w-full py-3 rounded-xl font-semibold transition-all flex items-center justify-center gap-2 bg-gradient-to-r from-blue-600 to-blue-700 text-white hover:from-blue-700 hover:to-blue-800 shadow-lg shadow-blue-500/25"
+                  >
+                    查看排期 <ArrowRight size={16} />
+                  </Link>
+                ) : (
+                  <button
+                    disabled
+                    className="w-full py-3 rounded-xl font-semibold flex items-center justify-center gap-2 bg-slate-200 text-slate-400 cursor-not-allowed"
+                  >
+                    <XCircle size={16} /> 维护中
+                  </button>
+                )}
               </div>
             </div>
           ))}
