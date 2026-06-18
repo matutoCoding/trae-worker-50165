@@ -59,11 +59,21 @@ export default function MyBookings() {
 
     let result;
     if (cancelType === 'partial' && partialStartTime && partialEndTime) {
+      const startHour = parseInt(partialStartTime.split(':')[0]);
+      const endHour = parseInt(partialEndTime.split(':')[0]);
+
+      if (endHour <= startHour) {
+        setCancelError('结束时间必须晚于开始时间');
+        return;
+      }
+
       const allSlotIds = selectedBooking.mergedFromIds || [];
       const slotsToCancel = allSlotIds.filter((slotId: string) => {
         const parts = slotId.split('_');
-        const slotTime = parts[parts.length - 1];
-        return slotTime >= partialStartTime && slotTime < partialEndTime;
+        const hourStr = parts[parts.length - 1];
+        const slotHour = parseInt(hourStr);
+        const slotStartTime = `${hourStr.padStart(2, '0')}:00`;
+        return slotStartTime >= partialStartTime && slotStartTime < partialEndTime;
       });
       
       if (slotsToCancel.length === 0) {
@@ -85,11 +95,21 @@ export default function MyBookings() {
     }
   };
 
-  const generateTimeOptions = (booking: Booking) => {
+  const generateStartTimeOptions = (booking: Booking) => {
     const start = parseInt(booking.startTime.split(':')[0]);
     const end = parseInt(booking.endTime.split(':')[0]);
     const options = [];
     for (let i = start; i < end; i++) {
+      options.push(`${i.toString().padStart(2, '0')}:00`);
+    }
+    return options;
+  };
+
+  const generateEndTimeOptions = (booking: Booking, afterStart: string) => {
+    const start = afterStart ? parseInt(afterStart.split(':')[0]) + 1 : parseInt(booking.startTime.split(':')[0]) + 1;
+    const end = parseInt(booking.endTime.split(':')[0]);
+    const options = [];
+    for (let i = start; i <= end; i++) {
       options.push(`${i.toString().padStart(2, '0')}:00`);
     }
     return options;
@@ -190,7 +210,7 @@ export default function MyBookings() {
         <div className="space-y-4">
           {filteredBookings.map((booking: Booking) => {
             const isExpanded = expandedBooking === booking.id;
-            const timeOptions = generateTimeOptions(booking);
+            const timeOptions = generateStartTimeOptions(booking);
 
             return (
               <div
@@ -388,11 +408,16 @@ export default function MyBookings() {
                   </label>
                   <select
                     value={partialStartTime}
-                    onChange={(e) => setPartialStartTime(e.target.value)}
+                    onChange={(e) => {
+                      setPartialStartTime(e.target.value);
+                      if (e.target.value >= partialEndTime) {
+                        setPartialEndTime('');
+                      }
+                    }}
                     className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
                   >
                     <option value="">选择时间</option>
-                    {generateTimeOptions(selectedBooking).map(time => (
+                    {generateStartTimeOptions(selectedBooking).map(time => (
                       <option key={time} value={time}>{time}</option>
                     ))}
                   </select>
@@ -404,10 +429,11 @@ export default function MyBookings() {
                   <select
                     value={partialEndTime}
                     onChange={(e) => setPartialEndTime(e.target.value)}
-                    className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                    disabled={!partialStartTime}
+                    className="w-full px-4 py-3 rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:bg-slate-50 disabled:text-slate-400"
                   >
                     <option value="">选择时间</option>
-                    {generateTimeOptions(selectedBooking).map(time => (
+                    {generateEndTimeOptions(selectedBooking, partialStartTime).map(time => (
                       <option key={time} value={time}>{time}</option>
                     ))}
                   </select>
